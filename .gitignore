@@ -1,0 +1,9 @@
+/build/
+.DS_Store
+*.xcuserstate
+xcuserdata/
+*.app/
+*.zip
+*.p12
+*.p8
+*.mobileprovision
