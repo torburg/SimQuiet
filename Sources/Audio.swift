@@ -13,7 +13,7 @@ struct Problem: LocalizedError {
     var errorDescription: String? { message }
 }
 
-struct Device: Codable, Sendable {
+struct Device: Codable, Sendable, Equatable {
     let name: String
     let udid: String
     let state: String

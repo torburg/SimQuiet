@@ -31,6 +31,7 @@ struct TemporaryDevice: AudioTools {
     }
 }
 
+#if !PANEL_TEST
 @main struct Checks {
     static func main() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -75,6 +76,12 @@ struct TemporaryDevice: AudioTools {
         let back = Router(tools: Fake(["a":blackHole,"b":blackHole]), file:file)
         s = await back.update(.scan)
         precondition(s.rows.map(\.output) == [system,blackHole] && s.prefs.managed.isEmpty)
+        let missing = await back.update(.mute("gone"))
+        precondition(missing.error != nil)
+        let fail = Router(tools: Fake(["a":system], driver: false), file:file)
+        let failed = await fail.update(.mute("a"))
+        precondition(failed.rows[0].error != nil && failed.rows[0].output == system && failed.prefs.managed.isEmpty)
         print("SimQuiet routing checks passed")
     }
 }
+#endif

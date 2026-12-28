@@ -2,136 +2,96 @@ import AppKit
 import ServiceManagement
 
 @MainActor
-final class MenuCommand: NSMenuItem {
-    private var handler: () -> Void
-    init(_ title: String, _ symbol: String? = nil, key: String = "", run: @escaping () -> Void) {
-        handler = run
-        super.init(title: title, action: #selector(invoke), keyEquivalent: key)
-        target = self
-        if let symbol { image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) }
-    }
-    required init(coder: NSCoder) { fatalError() }
-    @objc private func invoke() { handler() }
-}
-
-@MainActor
-final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let router = Router(tools: XcodeTools(), file: URL.applicationSupportDirectory
         .appendingPathComponent("SimQuiet/routes.json"))
     private let bar = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-    private let menu = NSMenu()
+    private let panel = Panel()
+    private let popover = NSPopover()
     private var view = Snapshot()
     private var working = false
+    private var pending: Action?
     private var quitting = false
     private var timer: Timer?
-    private var lastRefresh = Date.distantPast
+    private var revision = 0
+    private var stickyErrors: [String: String] = [:]
 
     func applicationDidFinishLaunching(_ note: Notification) {
-        menu.delegate = self
-        menu.autoenablesItems = false
-        bar.menu = menu
-        bar.button?.setAccessibilityLabel("SimQuiet")
-        drawMenu()
+        popover.behavior = .transient
+        popover.contentViewController = panel
+        popover.delegate = self
+        panel.send = { [weak self] in self?.request($0) }
+        panel.toggleLogin = { [weak self] in self?.toggleLogin() }
+        panel.quit = { NSApp.terminate(nil) }
+        bar.button?.target = self
+        bar.button?.action = #selector(togglePanel)
+        bar.button?.imagePosition = .imageLeading
         request(.scan)
     }
 
-    func menuWillOpen(_ menu: NSMenu) {
-        drawMenu()
-        if Date().timeIntervalSince(lastRefresh) > 3 { request(.scan) }
+    @objc private func togglePanel() {
+        guard let button = bar.button else { return }
+        if popover.isShown { popover.performClose(nil); return }
+        NSApp.activate(ignoringOtherApps: true)
+        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        popover.contentViewController?.view.window?.makeKey()
+        request(.scan)
     }
 
-    private func request(_ action: Action) {
-        guard !quitting else { return }
-        if case .scan = action, working { return }
+    func popoverDidClose(_ notification: Notification) {
+        if !working { schedule() }
+    }
+
+    private func schedule() {
         timer?.invalidate()
+        guard !quitting else { return }
+        let interval: TimeInterval = popover.isShown ? 5 : (view.prefs.automatic || !view.prefs.pending.isEmpty ? 8 : 30)
+        timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: false) { [weak self] _ in
+            Task { @MainActor in self?.request(.scan, background: true) }
+        }
+    }
+
+    private func request(_ action: Action, background: Bool = false) {
+        guard !quitting, pending == nil, !(action.scanning && working) else { return }
+        timer?.invalidate()
+        revision += 1
+        let token = revision
         working = true
+        if !action.scanning {
+            pending = action
+            if let id = action.target { stickyErrors[id] = nil }
+        }
+        if !background { drawPanel() }
         Task { [self] in
-            let result = await router.update(action)
-            guard !quitting else { return }
-            view = result
-            lastRefresh = Date()
-            working = false
-            drawMenu()
-            timer?.invalidate()
-            timer = Timer.scheduledTimer(withTimeInterval: view.prefs.automatic || !view.prefs.pending.isEmpty ? 8 : 30, repeats: false) { [weak self] _ in
-                Task { @MainActor in self?.request(.scan) }
+            // A user command supersedes an earlier refresh, never the reverse.
+            guard token == revision, !quitting else { return }
+            var result = await router.update(action)
+            guard token == revision, !quitting else { return }
+            if let id = action.target, let row = result.rows.first(where: { $0.device.udid == id }) {
+                stickyErrors[id] = row.error
             }
+            stickyErrors = stickyErrors.filter { key, _ in result.rows.contains { $0.device.udid == key && $0.output != blackHole } }
+            result.rows = result.rows.map { row in
+                Row(device: row.device, output: row.output, error: row.error ?? stickyErrors[row.device.udid])
+            }
+            let redraw = !background || view != result
+            view = result
+            pending = nil
+            working = false
+            if redraw { drawPanel() }
+            schedule()
         }
     }
 
-    private func caption(_ text: String, in target: NSMenu? = nil) {
-        let line = NSMenuItem(title: text, action: nil, keyEquivalent: "")
-        line.isEnabled = false
-        (target ?? menu).addItem(line)
-    }
-
-    private func drawMenu() {
-        let p = view.prefs
-        let count = view.rows.filter { $0.output == blackHole }.count
-        let warning = view.error != nil || view.rows.contains { $0.error != nil }
-        let symbol = warning ? "exclamationmark.triangle" : (count > 0 ? "speaker.slash.fill" : "waveform")
+    private func drawPanel() {
+        let count = view.quietCount
+        let symbol = pending != nil ? "hourglass" : view.warning ? "exclamationmark.triangle" : (count > 0 ? "speaker.slash.fill" : "waveform")
         bar.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "SimQuiet")
-        bar.button?.toolTip = "SimQuiet · BlackHole 2ch · \(count)/\(view.rows.count)"
-        menu.removeAllItems()
-        menu.addItem(NSMenuItem.sectionHeader(title: "SimQuiet"))
-        let auto = MenuCommand(tr("Auto-route to BlackHole", "Автоматически в BlackHole")) { [weak self] in
-            self?.request(.automatic(!p.automatic))
-        }
-        auto.state = p.automatic ? .on : .off
-        auto.isEnabled = view.ready
-        menu.addItem(auto)
-        caption(tr("Only simulators using System", "Только для симуляторов с выходом System"))
-        menu.addItem(.separator())
-        if let error = view.error { caption(error) }
-        else if !view.ready { caption(tr("Checking Xcode…", "Проверка Xcode…")) }
-        else if view.rows.isEmpty { caption(tr("No iOS simulators running", "Нет запущенных симуляторов iOS")) }
-        for row in view.rows { addDevice(row) }
-        if !p.pending.isEmpty {
-            caption(tr("Waiting to restore · ", "Ожидают возврата звука · ") + String(p.pending.count))
-        }
-        menu.addItem(.separator())
-        let restore = MenuCommand(tr("Restore outputs and pause", "Вернуть звук и отключить автоматику"), "arrow.uturn.backward") { [weak self] in
-            self?.request(.restoreAll)
-        }
-        restore.isEnabled = !p.managed.isEmpty || p.automatic
-        menu.addItem(restore)
-        menu.addItem(MenuCommand(tr("Refresh", "Обновить"), "arrow.clockwise", key: "r") { [weak self] in self?.request(.scan) })
-        menu.addItem(.separator())
-        let login = MenuCommand(tr("Open at login", "Открывать при входе")) { [weak self] in self?.toggleLogin() }
-        login.state = SMAppService.mainApp.status == .enabled ? .on : .off
-        menu.addItem(login)
-        menu.addItem(MenuCommand(tr("Quit SimQuiet", "Завершить SimQuiet"), key: "q") { NSApp.terminate(nil) })
-    }
-
-    private func addDevice(_ row: Row) {
-        let d = row.device
-        let id = d.udid
-        let p = view.prefs
-        let isQuiet = row.output == blackHole
-        let excluded = p.excluded.contains(id)
-        let route = isQuiet ? "BlackHole" : row.output == system ? "System" : row.output == nil ? "—" : tr("Other output", "Другой выход")
-        let title = "\(d.name)  ·  \(route)"
-        let device = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-        device.image = NSImage(systemSymbolName: row.error != nil ? "exclamationmark.triangle" : isQuiet ? "speaker.slash" : "speaker.wave.2", accessibilityDescription: nil)
-        let sub = NSMenu()
-        sub.autoenablesItems = false
-        device.submenu = sub
-        menu.addItem(device)
-        caption("iOS \(d.version)  ·  \(id.prefix(8))", in: sub)
-        if let issue = row.error { caption(issue, in: sub) }
-        if let out = row.output, out != blackHole && out != system { caption(String(out.prefix(55)), in: sub) }
-        if p.managed.contains(id) {
-            sub.addItem(MenuCommand(tr("Restore System", "Вернуть System"), "speaker.wave.2") { [weak self] in self?.request(.restore(id)) })
-        } else if row.output == system {
-            sub.addItem(MenuCommand(tr("Route to BlackHole", "Переключить на BlackHole"), "speaker.slash") { [weak self] in self?.request(.mute(id)) })
-        } else if row.output != nil {
-            caption(tr("Output set outside SimQuiet", "Выход выбран вне SimQuiet"), in: sub)
-        }
-        let skip = MenuCommand(tr("Exclude from automation", "Исключить из автоматики")) { [weak self] in
-            self?.request(.exclude(id, !excluded))
-        }
-        skip.state = excluded ? .on : .off
-        sub.addItem(skip)
+        bar.button?.title = view.rows.isEmpty ? "" : " " + String(count) + "/" + String(view.rows.count)
+        bar.button?.toolTip = "SimQuiet · " + view.summary
+        bar.button?.setAccessibilityLabel("SimQuiet · " + view.summary)
+        panel.render(view, pending: pending, login: SMAppService.mainApp.status == .enabled, refreshing: working && pending == nil)
+        popover.contentSize = panel.preferredContentSize
     }
 
     private func toggleLogin() {
@@ -141,7 +101,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             else if service.status != .requiresApproval { try service.register() }
             if service.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
         } catch { NSAlert(error: error).runModal() }
-        drawMenu()
+        drawPanel()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -158,6 +118,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 alert.addButton(withTitle: tr("Keep open", "Оставить открытым"))
                 if alert.runModal() == .alertSecondButtonReturn {
                     quitting = false
+                    pending = nil
                     sender.reply(toApplicationShouldTerminate: false)
                     request(.restoreAll)
                     return

@@ -1,6 +1,6 @@
 import Foundation
 
-struct Preferences: Codable, Sendable {
+struct Preferences: Codable, Sendable, Equatable {
     var automatic = false
     var excluded = Set<String>()
     // Only take ownership of System → BlackHole transitions made here.
@@ -8,12 +8,12 @@ struct Preferences: Codable, Sendable {
     var pending = Set<String>()
 }
 
-struct Row: Sendable {
+struct Row: Sendable, Equatable {
     let device: Device
     let output: String?
     let error: String?
 }
-struct Snapshot: Sendable {
+struct Snapshot: Sendable, Equatable {
     var prefs = Preferences()
     var rows = [Row]()
     var error: String?
@@ -73,7 +73,11 @@ actor Router {
                 result.prefs = p
                 return result
             }
-            for device in try tools.booted() {
+            let devices = try tools.booted()
+            if let target = action.target, !devices.contains(where: { $0.udid == target }) {
+                result.error = tr("The selected simulator is no longer running.", "Выбранный симулятор больше не запущен.")
+            }
+            for device in devices {
                 let id = device.udid
                 var route: String?
                 var issue: String?
@@ -87,8 +91,13 @@ actor Router {
                             p.pending.remove(id)
                             try save(p)
                         } else if p.pending.contains(id) {
-                            try tools.set(id, system)
-                            route = system
+                            do {
+                                try tools.set(id, system)
+                                route = system
+                            } catch {
+                                route = try? tools.output(id)
+                                if route != system { throw error }
+                            }
                             p.managed.remove(id)
                             p.pending.remove(id)
                             try save(p)
@@ -109,12 +118,15 @@ actor Router {
                             } catch {
                                 route = try? tools.output(id)
                                 if let route, route != blackHole { p.managed.remove(id); try save(p) }
-                                throw error
+                                if route != blackHole { throw error }
                             }
                         }
                     }
                 } catch {
                     issue = error.localizedDescription
+                }
+                if issue == nil && muteID == id && route != blackHole {
+                    issue = tr("Output changed. Check Device Hub and retry.", "Выход изменился. Проверьте Device Hub и повторите попытку.")
                 }
                 result.rows.append(Row(device: device, output: route, error: issue))
             }
@@ -124,4 +136,15 @@ actor Router {
         result.prefs = prefs ?? Preferences()
         return result
     }
+}
+
+extension Action {
+    var target: String? {
+        switch self {
+        case .mute(let id), .restore(let id), .exclude(let id, _): return id
+        default: return nil
+        }
+    }
+
+    var scanning: Bool { if case .scan = self { return true }; return false }
 }
